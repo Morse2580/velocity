@@ -1,0 +1,291 @@
+# Protocol performance alerting rules for M1 implementation
+# Monitors protocol parsing, serialization, and routing performance
+
+groups:
+  - name: protocol_performance_slo
+    interval: 5s
+    rules:
+      
+      # Critical: V2 Fast parsing exceeds 300μs SLO
+      - alert: PROTOCOL_V2_FAST_PARSE_SLO_VIOLATION
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_protocol_parse_duration_microseconds_bucket{
+              protocol_version="v2",
+              message_type="FastAuthRequest"
+            }[1m])
+          ) > 300
+        for: 10s
+        labels:
+          severity: critical
+          component: protocol
+          slo_type: parse_latency
+          tier: fast_path
+        annotations:
+          summary: "CRITICAL: V2 Fast parsing exceeds 300μs SLO"
+          description: |
+            V2 Fast protocol parsing P99: {{ $value }}μs
+            SLO Target: 300μs
+            This violates the ultra-fast path performance guarantee.
+            Deployment Profile: {{ $labels.deployment_profile }}
+      
+      # Warning: V2 Standard parsing exceeds 500μs SLO
+      - alert: PROTOCOL_V2_STANDARD_PARSE_SLO_VIOLATION
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_protocol_parse_duration_microseconds_bucket{
+              protocol_version="v2",
+              message_type="AuthRequest"
+            }[1m])
+          ) > 500
+        for: 15s
+        labels:
+          severity: warning
+          component: protocol
+          slo_type: parse_latency
+          tier: standard_path
+        annotations:
+          summary: "WARNING: V2 Standard parsing exceeds 500μs SLO"
+          description: |
+            V2 Standard protocol parsing P99: {{ $value }}μs
+            SLO Target: 500μs
+            Deployment Profile: {{ $labels.deployment_profile }}
+      
+      # V1 Traditional parsing baseline monitoring
+      - alert: PROTOCOL_V1_PARSE_BASELINE_EXCEEDED
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_protocol_parse_duration_microseconds_bucket{
+              protocol_version="v1"
+            }[1m])
+          ) > 5000
+        for: 30s
+        labels:
+          severity: info
+          component: protocol
+          slo_type: parse_latency
+          tier: traditional_path
+        annotations:
+          summary: "INFO: V1 parsing exceeds expected baseline"
+          description: |
+            V1 protocol parsing P99: {{ $value }}μs
+            Expected baseline: ~2000μs
+            This may indicate performance regression in V1 path.
+      
+      # Protocol routing performance
+      - alert: PROTOCOL_ROUTING_LATENCY_HIGH
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_protocol_routing_duration_microseconds_bucket[1m])
+          ) > 50
+        for: 10s
+        labels:
+          severity: warning
+          component: protocol
+          slo_type: routing_latency
+        annotations:
+          summary: "Protocol routing latency exceeds 50μs"
+          description: |
+            Protocol routing P99: {{ $value }}μs
+            SLO Target: 50μs
+            Source: {{ $labels.source_endpoint }}
+            Target: {{ $labels.target_endpoint }}
+            Reason: {{ $labels.classification_reason }}
+      
+      # Protocol message size monitoring
+      - alert: PROTOCOL_MESSAGE_SIZE_BLOAT
+        expr: |
+          histogram_quantile(0.95,
+            rate(payment_engine_protocol_message_size_bytes_bucket{
+              protocol_version="v2",
+              message_type="FastAuthRequest"
+            }[5m])
+          ) > 200
+        for: 60s
+        labels:
+          severity: warning
+          component: protocol
+          slo_type: message_size
+        annotations:
+          summary: "V2 Fast message size exceeds target"
+          description: |
+            V2 Fast message P95 size: {{ $value }} bytes
+            Target: ≤200 bytes (ideally 96 bytes)
+            This may impact parsing performance.
+            Deployment Profile: {{ $labels.deployment_profile }}
+
+  - name: protocol_improvement_monitoring
+    interval: 30s
+    rules:
+      
+      # Protocol improvement ratio monitoring
+      - alert: PROTOCOL_IMPROVEMENT_DEGRADED
+        expr: |
+          payment_engine_protocol_improvement_ratio{metric_type="parse_latency"} > 0.5
+        for: 2m
+        labels:
+          severity: warning
+          component: protocol
+          slo_type: improvement_ratio
+        annotations:
+          summary: "Protocol improvement ratio degraded"
+          description: |
+            Current improvement ratio: {{ $value }}
+            Target: <0.5 (V2 should be >50% faster than V1)
+            Deployment Profile: {{ $labels.deployment_profile }}
+            This indicates V2 optimizations are not performing as expected.
+      
+      # Insufficient protocol improvement
+      - alert: PROTOCOL_IMPROVEMENT_INSUFFICIENT
+        expr: |
+          # Calculate improvement in microseconds based on ratio
+          # If V1 baseline is 2000μs and ratio is 0.8, improvement is 400μs
+          (2000 * (1 - payment_engine_protocol_improvement_ratio{metric_type="parse_latency"})) < 2000
+        for: 5m
+        labels:
+          severity: critical
+          component: protocol
+          slo_type: improvement_absolute
+        annotations:
+          summary: "CRITICAL: Protocol improvement <2ms requirement"
+          description: |
+            Estimated improvement: {{ $value }}μs
+            Required: ≥2000μs (2ms)
+            Current ratio: {{ query "payment_engine_protocol_improvement_ratio{metric_type=\"parse_latency\"}" | first | value }}
+            This violates the fundamental M1 performance requirement.
+
+  - name: protocol_error_monitoring
+    interval: 15s
+    rules:
+      
+      # High protocol parsing error rate
+      - alert: PROTOCOL_PARSE_ERROR_RATE_HIGH
+        expr: |
+          rate(payment_engine_protocol_slo_violations_total{slo_type="parse_latency"}[2m]) > 0.01
+        for: 30s
+        labels:
+          severity: warning
+          component: protocol
+          slo_type: error_rate
+        annotations:
+          summary: "High protocol parsing SLO violation rate"
+          description: |
+            SLO violation rate: {{ $value }}/sec
+            Threshold: 0.01/sec
+            Protocol Version: {{ $labels.protocol_version }}
+            Threshold: {{ $labels.threshold_name }}
+      
+      # Routing classification failures
+      - alert: PROTOCOL_ROUTING_ERRORS
+        expr: |
+          increase(payment_engine_protocol_routing_duration_microseconds_count{classification_reason="error"}[5m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+          component: protocol
+          slo_type: routing_errors
+        annotations:
+          summary: "Protocol routing classification errors detected"
+          description: |
+            Routing errors in last 5 minutes: {{ $value }}
+            Source: {{ $labels.source_endpoint }}
+            This indicates issues with request classification logic.
+
+  - name: protocol_burn_rate
+    interval: 1m
+    rules:
+      
+      # Fast burn rate for protocol SLOs
+      - alert: PROTOCOL_SLO_FAST_BURN_RATE
+        expr: |
+          (
+            rate(payment_engine_protocol_slo_violations_total[1h]) > 0.1
+          ) and (
+            rate(payment_engine_protocol_slo_violations_total[5m]) > 0.1
+          )
+        for: 2m
+        labels:
+          severity: critical
+          component: protocol
+          slo_type: burn_rate
+          window: fast
+        annotations:
+          summary: "CRITICAL: Fast protocol SLO burn rate"
+          description: |
+            Protocol SLO violations consuming error budget rapidly.
+            Violation rate (1h): {{ query "rate(payment_engine_protocol_slo_violations_total[1h])" | first | value }}/sec
+            Violation rate (5m): {{ query "rate(payment_engine_protocol_slo_violations_total[5m])" | first | value }}/sec
+            Protocol: {{ $labels.protocol_version }}
+            Immediate investigation required.
+      
+      # Slow burn rate for protocol SLOs
+      - alert: PROTOCOL_SLO_SLOW_BURN_RATE
+        expr: |
+          rate(payment_engine_protocol_slo_violations_total[6h]) > 0.01
+        for: 15m
+        labels:
+          severity: warning
+          component: protocol
+          slo_type: burn_rate
+          window: slow
+        annotations:
+          summary: "Protocol SLO slow burn rate detected"
+          description: |
+            Protocol SLO violations trending upward over 6 hours.
+            Violation rate: {{ $value }}/sec
+            Protocol: {{ $labels.protocol_version }}
+            Consider protocol performance optimization.
+
+  - name: protocol_deployment_monitoring
+    interval: 1m
+    rules:
+      
+      # Performance variation across deployment profiles
+      - alert: PROTOCOL_PERFORMANCE_PROFILE_DEVIATION
+        expr: |
+          # Detect significant performance differences between profiles
+          (
+            max by(protocol_version, message_type) (
+              histogram_quantile(0.99,
+                rate(payment_engine_protocol_parse_duration_microseconds_bucket[5m])
+              )
+            )
+            -
+            min by(protocol_version, message_type) (
+              histogram_quantile(0.99,
+                rate(payment_engine_protocol_parse_duration_microseconds_bucket[5m])
+              )
+            )
+          ) > 500
+        for: 5m
+        labels:
+          severity: info
+          component: protocol
+          slo_type: profile_deviation
+        annotations:
+          summary: "Protocol performance varies significantly across profiles"
+          description: |
+            Performance variation: {{ $value }}μs between deployment profiles
+            Protocol: {{ $labels.protocol_version }}
+            Message Type: {{ $labels.message_type }}
+            This may indicate environment-specific performance issues.
+      
+      # Protocol version adoption monitoring
+      - alert: PROTOCOL_V1_USAGE_HIGH
+        expr: |
+          (
+            rate(payment_engine_protocol_parse_duration_microseconds_count{protocol_version="v1"}[10m])
+            /
+            rate(payment_engine_protocol_parse_duration_microseconds_count[10m])
+          ) > 0.5
+        for: 30m
+        labels:
+          severity: info
+          component: protocol
+          slo_type: version_adoption
+        annotations:
+          summary: "High V1 protocol usage detected"
+          description: |
+            V1 protocol usage: {{ $value | humanizePercentage }}
+            Consider promoting V2 protocol adoption for better performance.
+            V2 provides significant performance improvements over V1.

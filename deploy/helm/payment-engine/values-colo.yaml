@@ -1,0 +1,278 @@
+# Colocation facility deployment values  
+# Optimized for private cross-connect, RTT ≤1ms, 3-node quorum
+
+global:
+  imageRegistry: "registry.colo.company.com"
+  storageClass: "colo-nvme-ssd"
+
+# 3-node quorum for colo deployment  
+replicaCount: 3
+
+podTemplate:
+  # Balanced resources for colo infrastructure
+  resources:
+    limits:
+      cpu: "3000m"
+      memory: "3Gi"
+      hugepages-2Mi: "512Mi"
+    requests:
+      cpu: "1500m"
+      memory: "1.5Gi"
+      hugepages-2Mi: "512Mi"
+  
+  # Colo-specific node selection
+  nodeSelector:
+    node-type: "colo-compute"
+    nvme-storage: "true"
+    network-tier: "cross-connect"
+    proximity: "same-facility"
+  
+  # Spread across availability zones in colo
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: colo-zone
+            operator: In
+            values: ["zone-a", "zone-b", "zone-c"]
+          - key: cross-connect-latency
+            operator: In
+            values: ["sub-1ms"]
+    
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchExpressions:
+          - key: app.kubernetes.io/name
+            operator: In
+            values:
+            - payment-engine
+        topologyKey: colo-zone
+  
+  tolerations:
+  - key: "colo-dedicated"
+    operator: "Equal"
+    value: "payments"
+    effect: "NoSchedule"
+
+# Service optimized for colo cross-connect
+service:
+  type: ClusterIP
+  port: 8080
+  annotations:
+    service.beta.kubernetes.io/colo-cross-connect: "true"
+    networking.colo.io/latency-class: "sub-1ms"
+
+# Engine configuration for colo performance
+engine:
+  maxConcurrentRequests: 12000
+  requestTimeoutMs: 22
+  sloTargetP99Us: 13000 # Slightly relaxed for colo
+  
+  enableRules: true
+  enableML: true
+  enableVelocityTracking: true
+  enableAudit: true
+  
+  logLevel: "info"
+  logFormat: "json"
+
+# State storage for colo environment
+state:
+  persistence:
+    enabled: true
+    storageClass: "colo-nvme-ssd"
+    size: "300Gi"
+    accessModes:
+      - ReadWriteOnce
+  
+  cacheSize: "192"
+  compactionThreads: 6
+  memTableSize: "96"
+
+# Rules configuration for colo
+rules:
+  configSource: "vault"
+  reloadIntervalMinutes: 3
+  maxRulesPerRequest: 75
+  evaluationTimeoutMs: 0.7
+
+# ML configuration for colo
+ml:
+  modelPath: "/models/risk-model.onnx"
+  maxFeatures: 96
+  inferenceTimeoutMs: 2.5
+  
+  modelStorage:
+    type: "pvc"
+    source: "ml-models-colo"
+
+# Audit with colo Kafka setup
+audit:
+  enabled: true
+  kafka:
+    brokers: "kafka-colo.internal:9092"
+    topic: "payment-audit-colo"
+    batchSize: 3000
+    batchTimeoutMs: 75
+    compressionType: "lz4"
+  
+  hashChaining:
+    enabled: true
+    algorithm: "sha256"
+
+# Security for colo facility  
+security:
+  tls:
+    enabled: true
+    certPath: "/etc/tls/tls.crt"
+    keyPath: "/etc/tls/tls.key" 
+    caPath: "/etc/tls/ca.crt"
+  
+  vault:
+    enabled: true
+    address: "https://vault.colo.company.com:8200"
+    tokenPath: "/vault/secrets/token"
+    transitKeyName: "payment-engine-colo"
+
+# Observability for colo
+metrics:
+  enabled: true
+  port: 9090
+  
+  serviceMonitor:
+    enabled: true
+    interval: "7s"
+    scrapeTimeout: "7s"
+    labels:
+      environment: "colo"
+      facility: "primary"
+
+tracing:
+  enabled: true
+  jaegerEndpoint: "http://jaeger.colo.internal:14268/api/traces"
+  samplingRate: 0.1
+
+# Health checks for colo network
+healthcheck:
+  enabled: true
+  livenessProbe:
+    initialDelaySeconds: 8
+    periodSeconds: 8  
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readinessProbe:
+    initialDelaySeconds: 4
+    periodSeconds: 4
+    timeoutSeconds: 2
+    failureThreshold: 3
+
+# HPA for colo scaling
+hpa:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 12
+  targetCPUUtilizationPercentage: 65
+  targetMemoryUtilizationPercentage: 75
+
+# PDB for colo availability
+pdb:
+  enabled: true
+  minAvailable: 2
+
+# Network policy for colo security
+networkPolicy:
+  enabled: true
+  ingress:
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: payment-adapters
+      - podSelector:
+          matchLabels:
+            facility: colo
+      ports:
+      - protocol: TCP
+        port: 8080
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: monitoring
+      ports:
+      - protocol: TCP
+        port: 9090
+  
+  egress:
+    # Data layer access
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            name: data-services
+      ports:
+      - protocol: TCP
+        port: 9092
+      - protocol: TCP  
+        port: 5432
+    # Security services
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            name: vault
+      ports:
+      - protocol: TCP
+        port: 8200
+    # Cross-connect partner access
+    - to:
+      - podSelector:
+          matchLabels:
+            cross-connect: "partner-network"
+      ports:
+      - protocol: TCP
+        port: 443
+    # DNS resolution
+    - to: []
+      ports:
+      - protocol: UDP
+        port: 53
+
+# Colo-specific configuration
+configMaps:
+  engine-config:
+    data:
+      config.yaml: |
+        server:
+          port: 8080
+          read_timeout: "7s"
+          write_timeout: "7s"
+          idle_timeout: "90s"
+        engine:
+          max_concurrent_requests: 12000
+          request_timeout: "22ms"
+          slo_target_p99_us: 13000
+        state:
+          backend: "pebble"
+          data_path: "/data"
+          cache_size: 192
+        observability:
+          metrics_port: 9090
+          log_level: "info"
+          tracing_url: "http://jaeger.colo.internal:14268/api/traces"
+        security:
+          vault_address: "https://vault.colo.company.com:8200"
+          mtls_enabled: true
+
+# Colo-specific labels and annotations
+podLabels:
+  environment: "colo"
+  deployment-type: "colocation"
+  slo.payment-engine.io/latency-critical: "true"
+  performance.payment-engine.io/tier: "p99-13ms"
+  security.payment-engine.io/level: "high"
+  network.payment-engine.io/cross-connect: "enabled"
+
+podAnnotations:
+  deployment.payment-engine.io/facility: "colo-primary"
+  network.payment-engine.io/cross-connect-latency: "sub-1ms"
+  storage.payment-engine.io/tier: "nvme-ssd"
+  monitoring.payment-engine.io/scrape-interval: "7s"

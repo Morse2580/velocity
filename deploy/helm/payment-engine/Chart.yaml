@@ -1,0 +1,21 @@
+apiVersion: v2
+name: payment-engine
+description: Ultra-fast real-time payments decision engine with ≤30ms p99 latency
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - payments
+  - fintech
+  - real-time
+  - decision-engine
+  - authorization
+home: https://github.com/instant-engine/payment-engine
+sources:
+  - https://github.com/instant-engine/payment-engine
+maintainers:
+  - name: Payment Engine Team
+    email: team@instant-engine.io
+annotations:
+  category: Financial Services
+  licenses: Apache-2.0

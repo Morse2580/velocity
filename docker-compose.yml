@@ -1,0 +1,278 @@
+version: '3.8'
+
+services:
+  # Redpanda - Ultra-low latency streaming platform
+  redpanda:
+    image: redpandadata/redpanda:v23.3.5
+    container_name: redpanda
+    command:
+      - redpanda
+      - start
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr=internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr=internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+      - --smp=2
+      - --memory=2G
+      - --mode=dev-container
+      - --default-log-level=info
+      - --enable-features=schema_registry
+      # Performance tunings for sub-15ms p99
+      - --kafka-batch-max-bytes=16384
+      - --kafka-linger-ms=1
+      - --kafka-compression-type=lz4
+      - --kafka-acks-timeout-ms=100
+    ports:
+      - "18081:18081" # Schema Registry
+      - "18082:18082" # Pandaproxy
+      - "19092:19092" # Kafka
+      - "19644:9644"  # Admin API
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health --brokers=localhost:19092"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - payment_engine
+    deploy:
+      resources:
+        limits:
+          memory: 2.5G
+          cpus: '2.0'
+        reservations:
+          memory: 2G
+          cpus: '1.5'
+
+  # MinIO - S3-compatible storage for Parquet exports
+  minio:
+    image: minio/minio:RELEASE.2024-01-16T16-07-38Z
+    container_name: minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin123
+      MINIO_REGION_NAME: us-east-1
+      # Performance optimizations
+      MINIO_API_REQUESTS_MAX: 10000
+      MINIO_API_REQUESTS_DEADLINE: 10s
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - payment_engine
+
+  # PostgreSQL - Optimized for anchor/metadata storage
+  postgres:
+    image: postgres:16.1-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_DB: payment_engine
+      POSTGRES_USER: engine_user
+      POSTGRES_PASSWORD: engine_pass_2024
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+      # Performance tuning for low-latency OLTP
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command: |
+      postgres
+      -c shared_buffers=256MB
+      -c effective_cache_size=1GB
+      -c maintenance_work_mem=64MB
+      -c checkpoint_completion_target=0.9
+      -c wal_buffers=16MB
+      -c default_statistics_target=100
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c work_mem=4MB
+      -c min_wal_size=1GB
+      -c max_wal_size=4GB
+      -c max_connections=200
+      -c log_statement=none
+      -c log_duration=off
+      -c log_lock_waits=on
+      -c log_min_duration_statement=100
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U engine_user -d payment_engine"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - payment_engine
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
+
+  # HashiCorp Vault - Secrets management with transit engine
+  vault:
+    image: vault:1.15.4
+    container_name: vault
+    ports:
+      - "8200:8200"
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://0.0.0.0:8200
+      # Performance settings
+      VAULT_MAX_LEASE_TTL: 24h
+      VAULT_DEFAULT_LEASE_TTL: 1h
+    cap_add:
+      - IPC_LOCK
+    command: |
+      sh -c '
+      vault server -dev -dev-listen-address=0.0.0.0:8200 &
+      sleep 5
+      export VAULT_TOKEN=dev-root-token
+      vault auth enable userpass
+      vault secrets enable transit
+      vault write -f transit/keys/payment-engine type=aes256-gcm96
+      vault policy write payment-engine - <<EOF
+      path "transit/encrypt/payment-engine" {
+        capabilities = ["update"]
+      }
+      path "transit/decrypt/payment-engine" {
+        capabilities = ["update"]
+      }
+      path "transit/datakey/plaintext/payment-engine" {
+        capabilities = ["update"]
+      }
+      EOF
+      wait
+      '
+    healthcheck:
+      test: ["CMD-SHELL", "vault status || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - payment_engine
+
+  # Prometheus - Metrics collection with performance focus
+  prometheus:
+    image: prom/prometheus:v2.48.1
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+      - '--storage.tsdb.retention.size=5GB'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--web.enable-lifecycle'
+      - '--web.enable-admin-api'
+      # Performance optimizations for high-frequency metrics
+      - '--storage.tsdb.min-block-duration=2h'
+      - '--storage.tsdb.max-block-duration=2h'
+      - '--query.timeout=30s'
+      - '--query.max-concurrency=20'
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/rules/:/etc/prometheus/rules/:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9090/-/healthy || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - payment_engine
+
+  # Grafana - Visualization with performance dashboards
+  grafana:
+    image: grafana/grafana:10.2.3
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_INSTALL_PLUGINS: grafana-piechart-panel
+      # Performance settings
+      GF_RENDERING_SERVER_URL: ""
+      GF_RENDERING_CALLBACK_URL: http://grafana:3000/
+      GF_DATABASE_WAL: true
+      GF_DATABASE_CACHE_MODE: shared
+      GF_LIVE_ALLOWED_ORIGINS: "*"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - payment_engine
+    depends_on:
+      - prometheus
+
+  # Redis - Hot cache for velocity tracking
+  redis:
+    image: redis:7.2.4-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    command: |
+      redis-server
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --save ""
+      --appendonly no
+      --tcp-keepalive 60
+      --timeout 0
+      --databases 1
+      --maxclients 10000
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    networks:
+      - payment_engine
+    deploy:
+      resources:
+        limits:
+          memory: 600M
+          cpus: '0.5'
+
+networks:
+  payment_engine:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  redpanda_data:
+    driver: local
+  minio_data:
+    driver: local
+  postgres_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+  redis_data:
+    driver: local

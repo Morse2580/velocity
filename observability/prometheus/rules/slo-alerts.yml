@@ -1,0 +1,265 @@
+# SLO alerting rules for payment engine
+# These rules enforce our contractual SLOs and trigger immediate alerts
+
+groups:
+  - name: payment_engine_slo_violations
+    interval: 5s  # Fast evaluation for critical SLO breaches
+    rules:
+      
+      # Critical SLO violation: Total P99 latency exceeds 30ms
+      - alert: SLO_P99_TOTAL_CRITICAL_VIOLATION
+        expr: |
+          histogram_quantile(0.99, 
+            rate(payment_engine_total_duration_microseconds_bucket[1m])
+          ) > 30000
+        for: 10s  # Immediate alert after 10 seconds
+        labels:
+          severity: critical
+          slo_type: latency
+          component: total
+          tier: p99
+        annotations:
+          summary: "CRITICAL: Total P99 latency exceeds 30ms SLO"
+          description: |
+            Total P99 latency is {{ $value }}μs, exceeding the contractual 30ms (30000μs) SLO.
+            This is a CRITICAL SLO violation requiring immediate attention.
+            Current P99: {{ $value | humanizeDuration }}
+            SLO Target: 30ms
+            Breach Duration: {{ $labels.for }}
+          
+      # Warning: Total P99 latency exceeds internal 15ms target
+      - alert: SLO_P99_TOTAL_WARNING
+        expr: |
+          histogram_quantile(0.99, 
+            rate(payment_engine_total_duration_microseconds_bucket[1m])
+          ) > 15000
+        for: 30s
+        labels:
+          severity: warning
+          slo_type: latency
+          component: total
+          tier: p99
+        annotations:
+          summary: "WARNING: Total P99 latency exceeds internal 15ms target"
+          description: |
+            Total P99 latency is {{ $value }}μs, exceeding internal 15ms target.
+            Still within contractual 30ms SLO but approaching danger zone.
+            Current P99: {{ $value | humanizeDuration }}
+            Internal Target: 15ms
+            Contractual SLO: 30ms
+      
+      # Component-level SLO violations
+      
+      # Adapter P99 > 5ms
+      - alert: SLO_P99_ADAPTER_VIOLATION
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_stage_duration_microseconds_bucket{stage=~"adapter_.*"}[1m])
+          ) > 5000
+        for: 15s
+        labels:
+          severity: warning
+          slo_type: latency
+          component: adapter
+          tier: p99
+        annotations:
+          summary: "Adapter P99 latency exceeds 5ms budget"
+          description: |
+            Adapter P99 latency: {{ $value }}μs ({{ $value | humanizeDuration }})
+            Budget: 5ms
+            Stage: {{ $labels.stage }}
+      
+      # Rules engine P99 > 0.5ms
+      - alert: SLO_P99_RULES_VIOLATION
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_stage_duration_microseconds_bucket{stage="rules_eval"}[1m])
+          ) > 500
+        for: 15s
+        labels:
+          severity: warning
+          slo_type: latency
+          component: rules
+          tier: p99
+        annotations:
+          summary: "Rules engine P99 latency exceeds 0.5ms budget"
+          description: |
+            Rules P99 latency: {{ $value }}μs
+            Budget: 500μs (0.5ms)
+            This indicates rules complexity may be too high or evaluation is inefficient.
+      
+      # State layer P99 > 100μs
+      - alert: SLO_P99_STATE_VIOLATION
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_stage_duration_microseconds_bucket{stage=~"state_.*"}[1m])
+          ) > 100
+        for: 15s
+        labels:
+          severity: critical  # State is critical - any slowdown cascades
+          slo_type: latency
+          component: state
+          tier: p99
+        annotations:
+          summary: "CRITICAL: State layer P99 latency exceeds 100μs budget"
+          description: |
+            State P99 latency: {{ $value }}μs
+            Budget: 100μs
+            Stage: {{ $labels.stage }}
+            State layer slowdown cascades to all operations - investigate immediately.
+      
+      # ML inference P99 > 3ms
+      - alert: SLO_P99_ML_VIOLATION
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_stage_duration_microseconds_bucket{stage="ml_inference"}[1m])
+          ) > 3000
+        for: 20s
+        labels:
+          severity: warning
+          slo_type: latency
+          component: ml
+          tier: p99
+        annotations:
+          summary: "ML inference P99 latency exceeds 3ms budget"
+          description: |
+            ML inference P99 latency: {{ $value }}μs ({{ $value | humanizeDuration }})
+            Budget: 3ms
+            Consider model optimization or feature vector reduction.
+      
+      # Audit emit P99 > 1ms
+      - alert: SLO_P99_AUDIT_VIOLATION
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_stage_duration_microseconds_bucket{stage="audit_emit"}[1m])
+          ) > 1000
+        for: 20s
+        labels:
+          severity: warning
+          slo_type: latency
+          component: audit
+          tier: p99
+        annotations:
+          summary: "Audit emit P99 latency exceeds 1ms budget"
+          description: |
+            Audit emit P99 latency: {{ $value }}μs ({{ $value | humanizeDuration }})
+            Budget: 1ms
+            Check Kafka producer batching and network connectivity.
+
+  - name: payment_engine_availability_slo
+    interval: 15s
+    rules:
+      
+      # Availability SLO: 99.99% uptime
+      - alert: SLO_AVAILABILITY_VIOLATION
+        expr: |
+          (
+            1 - (
+              rate(payment_engine_requests_total{result="error"}[5m]) /
+              rate(payment_engine_requests_total[5m])
+            )
+          ) < 0.9999
+        for: 1m
+        labels:
+          severity: critical
+          slo_type: availability
+        annotations:
+          summary: "CRITICAL: Availability below 99.99% SLO"
+          description: |
+            Current availability: {{ $value | humanizePercentage }}
+            SLO Target: 99.99%
+            Error rate: {{ with (query "rate(payment_engine_requests_total{result=\"error\"}[5m])") }}{{ . | first | value | humanize }}{{ end }}/s
+      
+      # High error rate warning
+      - alert: SLO_ERROR_RATE_HIGH
+        expr: |
+          rate(payment_engine_requests_total{result="error"}[5m]) /
+          rate(payment_engine_requests_total[5m]) > 0.01
+        for: 30s
+        labels:
+          severity: warning
+          slo_type: availability
+        annotations:
+          summary: "High error rate detected"
+          description: |
+            Error rate: {{ $value | humanizePercentage }}
+            Threshold: 1%
+            This could impact availability SLO if sustained.
+
+  - name: payment_engine_correctness_slo
+    interval: 10s
+    rules:
+      
+      # Idempotency violations
+      - alert: SLO_IDEMPOTENCY_VIOLATION
+        expr: |
+          increase(payment_engine_idempotency_violations_total[1m]) > 0
+        for: 0s  # Immediate alert
+        labels:
+          severity: critical
+          slo_type: correctness
+        annotations:
+          summary: "CRITICAL: Idempotency violation detected"
+          description: |
+            Idempotency violations: {{ $value }}
+            This indicates duplicate processing of requests, violating exactness SLO.
+      
+      # Audit hash chain breaks
+      - alert: SLO_AUDIT_INTEGRITY_VIOLATION
+        expr: |
+          increase(payment_engine_audit_hash_chain_breaks_total[1m]) > 0
+        for: 0s  # Immediate alert
+        labels:
+          severity: critical
+          slo_type: correctness
+        annotations:
+          summary: "CRITICAL: Audit hash chain integrity violation"
+          description: |
+            Hash chain breaks: {{ $value }}
+            Tamper-evident audit trail compromised - investigate immediately.
+
+  - name: payment_engine_slo_burn_rate
+    interval: 30s
+    rules:
+      
+      # Fast burn rate: 2% of monthly budget in 1 hour
+      - alert: SLO_LATENCY_FAST_BURN_RATE
+        expr: |
+          (
+            histogram_quantile(0.99,
+              rate(payment_engine_total_duration_microseconds_bucket[1h])
+            ) > 30000
+          ) and (
+            histogram_quantile(0.99,
+              rate(payment_engine_total_duration_microseconds_bucket[5m])
+            ) > 30000
+          )
+        for: 2m
+        labels:
+          severity: critical
+          slo_type: burn_rate
+          window: fast
+        annotations:
+          summary: "CRITICAL: Fast SLO burn rate - 2% monthly budget in 1 hour"
+          description: |
+            P99 latency consistently exceeding 30ms SLO.
+            At this rate, monthly error budget will be exhausted quickly.
+            Immediate intervention required.
+      
+      # Slow burn rate: 10% of monthly budget in 1 day
+      - alert: SLO_LATENCY_SLOW_BURN_RATE
+        expr: |
+          histogram_quantile(0.99,
+            rate(payment_engine_total_duration_microseconds_bucket[24h])
+          ) > 30000
+        for: 15m
+        labels:
+          severity: warning
+          slo_type: burn_rate
+          window: slow
+        annotations:
+          summary: "WARNING: Slow SLO burn rate - consuming monthly error budget"
+          description: |
+            P99 latency trending above 30ms SLO over 24 hours.
+            Monthly error budget being consumed at elevated rate.
+            Investigation and optimization recommended.

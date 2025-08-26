@@ -1,0 +1,126 @@
+# Prometheus configuration optimized for payment engine SLO monitoring
+global:
+  scrape_interval: 5s        # High frequency for latency monitoring
+  evaluation_interval: 5s    # Fast alerting
+  scrape_timeout: 4s
+  
+  external_labels:
+    cluster: 'payment-engine'
+    environment: 'dev'
+
+# Alertmanager configuration
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+          - alertmanager:9093
+
+# Rule files for SLO alerting
+rule_files:
+  - "rules/slo-alerts.yml"
+  - "rules/performance-alerts.yml" 
+  - "rules/protocol-alerts.yml"
+  - "rules/business-alerts.yml"
+
+# Scrape configurations optimized for performance monitoring
+scrape_configs:
+  # Payment engine main service
+  - job_name: 'payment-engine'
+    scrape_interval: 2s      # Ultra-frequent for critical SLO metrics
+    scrape_timeout: 2s
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['payment-engine:9090']
+    metric_relabel_configs:
+      # Keep only essential metrics for performance
+      - source_labels: [__name__]
+        regex: 'payment_engine_(stage_duration|total_duration|slo_violations|stage_errors).*'
+        action: keep
+      - source_labels: [__name__]
+        regex: 'go_(memstats|gc).*'
+        action: keep
+      - source_labels: [__name__]
+        regex: 'process_(cpu|memory).*'
+        action: keep
+
+  # Adapters (ISO 8583 and HTTP)
+  - job_name: 'payment-adapters'
+    scrape_interval: 5s
+    static_configs:
+      - targets: 
+        - 'adapter-iso8583:9090'
+        - 'adapter-http:9090'
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'adapter_(parse_duration|format_duration|errors).*'
+        action: keep
+
+  # Infrastructure services
+  - job_name: 'redpanda'
+    scrape_interval: 10s
+    static_configs:
+      - targets: ['redpanda:9644']
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'redpanda_(kafka_request_latency|produce_latency).*'
+        action: keep
+
+  - job_name: 'postgres'
+    scrape_interval: 10s
+    static_configs:
+      - targets: ['postgres-exporter:9187']
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'pg_(stat_database|locks).*'
+        action: keep
+
+  - job_name: 'redis'
+    scrape_interval: 10s
+    static_configs:
+      - targets: ['redis-exporter:9121']
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'redis_(commands|memory|latency).*'
+        action: keep
+
+  # System metrics
+  - job_name: 'node-exporter'
+    scrape_interval: 10s
+    static_configs:
+      - targets: ['node-exporter:9100']
+    metric_relabel_configs:
+      # Focus on performance-critical system metrics
+      - source_labels: [__name__]
+        regex: 'node_(cpu|memory|disk|network).*'
+        action: keep
+      - source_labels: [__name__]
+        regex: 'node_nvme.*'
+        action: keep
+
+  # Kubernetes metrics (if running in k8s)
+  - job_name: 'kube-state-metrics'
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['kube-state-metrics:8080']
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'kube_(pod|deployment|node).*'
+        action: keep
+
+# Storage configuration optimized for performance metrics
+storage:
+  tsdb:
+    retention.time: 7d
+    retention.size: 5GB
+    # Optimize for high-frequency, short-term data
+    min-block-duration: 2h
+    max-block-duration: 2h
+
+# Remote write configuration for long-term storage
+remote_write:
+  - url: "http://minio:9000/prometheus-remote-write"
+    queue_config:
+      capacity: 10000
+      batch_send_deadline: 5s
+      min_shards: 10
+      max_shards: 200

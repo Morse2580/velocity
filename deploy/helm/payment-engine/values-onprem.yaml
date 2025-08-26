@@ -1,0 +1,278 @@
+# On-premises deployment values
+# Optimized for same-rack/L2 deployment with strict egress control
+
+global:
+  imageRegistry: "harbor.internal.company.com"
+  storageClass: "local-nvme"
+
+# Higher replica count for on-prem availability
+replicaCount: 5
+
+# On-prem specific pod configuration  
+podTemplate:
+  # Higher resource allocation for dedicated hardware
+  resources:
+    limits:
+      cpu: "4000m"
+      memory: "4Gi"
+      # Request huge pages for memory performance
+      hugepages-2Mi: "1Gi"
+    requests:
+      cpu: "2000m"
+      memory: "2Gi"
+      hugepages-2Mi: "1Gi"
+  
+  # Node selection for on-prem hardware
+  nodeSelector:
+    node-type: "bare-metal"
+    nvme-storage: "true"
+    network-tier: "10gbe"
+    rack-location: "same-l2"
+  
+  # Strict pod placement for latency
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: rack-id
+            operator: In
+            values: ["rack-primary", "rack-secondary"]
+          - key: network-latency-tier
+            operator: In
+            values: ["tier-1"]
+    
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchExpressions:
+          - key: app.kubernetes.io/name
+            operator: In
+            values:
+            - payment-engine
+        topologyKey: kubernetes.io/hostname
+  
+  # Tolerations for dedicated payment processing nodes
+  tolerations:
+  - key: "dedicated-payments"
+    operator: "Equal"
+    value: "true"
+    effect: "NoSchedule"
+
+# Service configuration for internal network
+service:
+  type: ClusterIP
+  port: 8080
+  annotations:
+    # Internal load balancer for same-rack access
+    service.beta.kubernetes.io/internal-load-balancer: "true"
+    # Network QoS for payment traffic
+    networking.gke.io/load-balancer-type: "Internal"
+
+# Engine tuned for on-prem performance
+engine:
+  # Aggressive performance settings
+  maxConcurrentRequests: 15000
+  requestTimeoutMs: 20  # Tighter timeout for on-prem
+  sloTargetP99Us: 12000 # Even tighter SLO target
+  
+  # Enable all features for full on-prem deployment
+  enableRules: true
+  enableML: true
+  enableVelocityTracking: true
+  enableAudit: true
+  
+  # Production logging
+  logLevel: "warn"
+  logFormat: "json"
+
+# State storage optimized for NVMe
+state:
+  persistence:
+    enabled: true
+    storageClass: "local-nvme"
+    size: "500Gi"
+    accessModes:
+      - ReadWriteOnce
+  
+  # Aggressive caching for on-prem performance
+  cacheSize: "256" # MB
+  compactionThreads: 8
+  memTableSize: "128" # MB
+
+# Rules with vault backend for security
+rules:
+  configSource: "vault"
+  reloadIntervalMinutes: 1 # Faster reload for on-prem
+  maxRulesPerRequest: 100 # Higher limit
+  evaluationTimeoutMs: 0.5 # Tighter timeout
+
+# ML with dedicated model storage
+ml:
+  modelPath: "/models/risk-model.onnx"
+  maxFeatures: 128 # Higher feature count for on-prem
+  inferenceTimeoutMs: 2 # Tighter ML timeout
+  
+  modelStorage:
+    type: "pvc"
+    source: "ml-models-pvc"
+
+# Audit with dedicated Kafka cluster
+audit:
+  enabled: true
+  kafka:
+    brokers: "kafka-cluster:9092"
+    topic: "payment-audit-prod"
+    batchSize: 5000 # Larger batches for throughput
+    batchTimeoutMs: 50 # Faster batching
+    compressionType: "zstd" # Better compression for storage
+  
+  hashChaining:
+    enabled: true
+    algorithm: "sha256"
+
+# Security - full mTLS and Vault integration
+security:
+  tls:
+    enabled: true
+    certPath: "/etc/tls/tls.crt"
+    keyPath: "/etc/tls/tls.key"
+    caPath: "/etc/tls/ca.crt"
+  
+  vault:
+    enabled: true
+    address: "https://vault.internal.company.com:8200"
+    tokenPath: "/vault/secrets/token"
+    transitKeyName: "payment-engine-prod"
+
+# Comprehensive observability
+metrics:
+  enabled: true
+  port: 9090
+  
+  serviceMonitor:
+    enabled: true
+    interval: "5s" # Frequent scraping for on-prem
+    scrapeTimeout: "5s"
+    labels:
+      environment: "production"
+      tier: "critical"
+
+tracing:
+  enabled: true
+  jaegerEndpoint: "http://jaeger.observability.svc.cluster.local:14268/api/traces"
+  samplingRate: 0.05 # Lower sampling for prod performance
+
+# Aggressive health checks for fast failover
+healthcheck:
+  enabled: true
+  livenessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 2
+  readinessProbe:
+    initialDelaySeconds: 2
+    periodSeconds: 2
+    timeoutSeconds: 1
+    failureThreshold: 2
+
+# Conservative autoscaling for on-prem
+hpa:
+  enabled: true
+  minReplicas: 5
+  maxReplicas: 15 # Limited by hardware
+  targetCPUUtilizationPercentage: 60 # Conservative for stability
+  targetMemoryUtilizationPercentage: 70
+
+# Strict PDB for on-prem availability
+pdb:
+  enabled: true
+  minAvailable: 3
+
+# Restrictive network policy for on-prem security
+networkPolicy:
+  enabled: true
+  ingress:
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: payment-adapters
+      - podSelector:
+          matchLabels:
+            component: adapter
+      ports:
+      - protocol: TCP
+        port: 8080
+    # Monitoring access
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: observability
+      ports:
+      - protocol: TCP
+        port: 9090
+  
+  egress:
+    # Database access
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            name: data-layer
+      ports:
+      - protocol: TCP
+        port: 9092 # Kafka
+      - protocol: TCP
+        port: 5432 # Postgres
+    # Vault access
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            name: security
+      ports:
+      - protocol: TCP
+        port: 8200
+    # DNS
+    - to: []
+      ports:
+      - protocol: UDP
+        port: 53
+
+# On-prem specific config
+configMaps:
+  engine-config:
+    data:
+      config.yaml: |
+        server:
+          port: 8080
+          read_timeout: "5s"
+          write_timeout: "5s"
+          idle_timeout: "60s"
+        engine:
+          max_concurrent_requests: 15000
+          request_timeout: "20ms"
+          slo_target_p99_us: 12000
+        state:
+          backend: "pebble"
+          data_path: "/data"
+          cache_size: 256
+        observability:
+          metrics_port: 9090
+          log_level: "warn"
+          enable_profile: false
+        security:
+          vault_address: "https://vault.internal.company.com:8200"
+          mtls_enabled: true
+
+# Additional labels for on-prem environment
+podLabels:
+  environment: "production"
+  deployment-type: "on-premises"
+  slo.payment-engine.io/latency-critical: "true"
+  performance.payment-engine.io/tier: "p99-12ms"
+  security.payment-engine.io/level: "high"
+
+podAnnotations:
+  deployment.payment-engine.io/rack-locality: "required"
+  network.payment-engine.io/qos: "guaranteed"
+  storage.payment-engine.io/performance: "nvme-optimized"

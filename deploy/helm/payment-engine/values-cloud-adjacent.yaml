@@ -1,0 +1,302 @@
+# Cloud-adjacent deployment values
+# Optimized for same VPC/AZ only, no Internet on hot path
+
+global:
+  imageRegistry: "ecr.us-east-1.amazonaws.com"
+  storageClass: "gp3-nvme"
+
+# Standard cloud scaling
+replicaCount: 4
+
+podTemplate:
+  # Cloud instance optimized resources
+  resources:
+    limits:
+      cpu: "2000m" 
+      memory: "2Gi"
+    requests:
+      cpu: "1000m"
+      memory: "1Gi"
+  
+  # Cloud-specific node selection
+  nodeSelector:
+    node.kubernetes.io/instance-type: "c6i.xlarge"
+    karpenter.sh/capacity-type: "on-demand"
+    topology.kubernetes.io/zone: "us-east-1a"
+  
+  # AZ affinity for cloud deployment
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: topology.kubernetes.io/zone
+            operator: In
+            values: ["us-east-1a"] # Same AZ only
+          - key: karpenter.sh/capacity-type  
+            operator: In
+            values: ["on-demand"]
+    
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+            - key: app.kubernetes.io/name
+              operator: In
+              values:
+              - payment-engine
+          topologyKey: topology.kubernetes.io/zone
+
+# Cloud load balancer service
+service:
+  type: ClusterIP
+  port: 8080
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+    service.beta.kubernetes.io/aws-load-balancer-internal: "true"
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "false"
+
+# Engine config for cloud deployment
+engine:
+  maxConcurrentRequests: 8000 # Conservative for cloud
+  requestTimeoutMs: 25        # Standard timeout
+  sloTargetP99Us: 15000      # Standard SLO
+  
+  enableRules: true
+  enableML: true
+  enableVelocityTracking: true
+  enableAudit: true
+  
+  logLevel: "info"
+  logFormat: "json"
+
+# EBS storage for cloud
+state:
+  persistence:
+    enabled: true
+    storageClass: "gp3-nvme"
+    size: "200Gi"
+    accessModes:
+      - ReadWriteOnce
+  
+  cacheSize: "128"
+  compactionThreads: 4
+  memTableSize: "64"
+
+# Rules with standard config
+rules:
+  configSource: "configmap"
+  reloadIntervalMinutes: 5
+  maxRulesPerRequest: 50
+  evaluationTimeoutMs: 1
+
+# ML with standard configuration
+ml:
+  modelPath: "/models/risk-model.onnx"
+  maxFeatures: 64
+  inferenceTimeoutMs: 3
+  
+  modelStorage:
+    type: "configmap"
+    source: "risk-model"
+
+# Audit with managed Kafka (MSK)
+audit:
+  enabled: true
+  kafka:
+    brokers: "msk-cluster.us-east-1.amazonaws.com:9092"
+    topic: "payment-audit-cloud"
+    batchSize: 1000
+    batchTimeoutMs: 100
+    compressionType: "lz4"
+  
+  hashChaining:
+    enabled: true
+    algorithm: "sha256"
+
+# Security with AWS integrations
+security:
+  tls:
+    enabled: true
+    certPath: "/etc/tls/tls.crt"
+    keyPath: "/etc/tls/tls.key"
+    caPath: "/etc/tls/ca.crt"
+  
+  vault:
+    enabled: false # Use AWS Secrets Manager instead
+    
+  # AWS-specific security
+  aws:
+    secretsManager:
+      enabled: true
+      region: "us-east-1"
+    
+    kms:
+      enabled: true
+      keyId: "arn:aws:kms:us-east-1:123456789012:key/payment-engine"
+
+# Cloud observability with managed services
+metrics:
+  enabled: true
+  port: 9090
+  
+  serviceMonitor:
+    enabled: false # Use CloudWatch instead
+    
+  # CloudWatch integration
+  cloudWatch:
+    enabled: true
+    region: "us-east-1"
+    namespace: "PaymentEngine/Production"
+
+tracing:
+  enabled: true
+  # AWS X-Ray integration
+  xray:
+    enabled: true
+    samplingRate: 0.1
+  
+  # Fallback Jaeger
+  jaegerEndpoint: "http://jaeger.observability.svc.cluster.local:14268/api/traces"
+  samplingRate: 0.1
+
+# Standard cloud health checks
+healthcheck:
+  enabled: true
+  livenessProbe:
+    initialDelaySeconds: 15
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+# Cloud-native autoscaling
+hpa:
+  enabled: true
+  minReplicas: 4
+  maxReplicas: 50 # Scale with cloud capacity
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  
+  # Custom metrics scaling
+  customMetrics:
+    - type: Pods
+      pods:
+        metric:
+          name: payment_engine_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "1000"
+
+# Cloud PDB
+pdb:
+  enabled: true
+  minAvailable: 2
+
+# Cloud network policy (relaxed)
+networkPolicy:
+  enabled: true
+  ingress:
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: payment-adapters
+      - namespaceSelector:
+          matchLabels:
+            name: api-gateway
+      ports:
+      - protocol: TCP
+        port: 8080
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: monitoring
+      ports:
+      - protocol: TCP
+        port: 9090
+  
+  egress:
+    # Managed services access
+    - to: []
+      ports:
+      - protocol: TCP
+        port: 443 # HTTPS for AWS services
+      - protocol: TCP
+        port: 9092 # MSK
+    # Internal services
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            name: data-services
+      ports:
+      - protocol: TCP
+        port: 5432
+    # DNS
+    - to: []
+      ports:
+      - protocol: UDP
+        port: 53
+
+# Cloud-specific configuration
+configMaps:
+  engine-config:
+    data:
+      config.yaml: |
+        server:
+          port: 8080
+          read_timeout: "10s"
+          write_timeout: "10s"
+          idle_timeout: "120s"
+        engine:
+          max_concurrent_requests: 8000
+          request_timeout: "25ms"
+          slo_target_p99_us: 15000
+        state:
+          backend: "pebble"
+          data_path: "/data"
+          cache_size: 128
+        observability:
+          metrics_port: 9090
+          log_level: "info"
+          enable_profile: false
+        security:
+          mtls_enabled: true
+        aws:
+          region: "us-east-1"
+          secrets_manager_enabled: true
+          kms_enabled: true
+
+# AWS-specific secrets
+secrets:
+  aws-credentials:
+    type: Opaque
+    data: {} # Populated by external-secrets or IRSA
+
+# Cloud-specific labels and annotations
+podLabels:
+  environment: "cloud"
+  deployment-type: "cloud-adjacent"
+  slo.payment-engine.io/latency-critical: "true"
+  performance.payment-engine.io/tier: "p99-15ms"
+  security.payment-engine.io/level: "standard"
+  cloud.payment-engine.io/provider: "aws"
+
+podAnnotations:
+  deployment.payment-engine.io/placement: "same-az-only"
+  network.payment-engine.io/internet-access: "denied"
+  storage.payment-engine.io/type: "ebs-gp3"
+  monitoring.payment-engine.io/cloudwatch: "enabled"
+  security.payment-engine.io/secrets-manager: "enabled"
+  
+# Service Account for AWS IAM integration
+serviceAccount:
+  create: true
+  name: payment-engine
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::123456789012:role/PaymentEngineServiceRole"

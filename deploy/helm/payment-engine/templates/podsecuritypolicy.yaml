@@ -1,0 +1,91 @@
+{{- if .Values.podSecurityPolicy.enabled }}
+apiVersion: policy/v1beta1
+kind: PodSecurityPolicy
+metadata:
+  name: {{ include "payment-engine.fullname" . }}
+  labels:
+    {{- include "payment-engine.labels" . | nindent 4 }}
+spec:
+  # Security constraints for payment engine pods
+  privileged: false
+  allowPrivilegeEscalation: false
+  
+  # Required security context
+  requiredDropCapabilities:
+    - ALL
+  
+  # Volume restrictions
+  volumes:
+    - 'configMap'
+    - 'secret'
+    - 'persistentVolumeClaim'
+    - 'emptyDir'
+    - 'projected'
+  
+  # Filesystem restrictions
+  readOnlyRootFilesystem: true
+  allowedHostPaths: []
+  
+  # Network restrictions
+  hostNetwork: false
+  hostIPC: false
+  hostPID: false
+  hostPorts: []
+  
+  # Run as non-root
+  runAsUser:
+    rule: 'MustRunAsNonRoot'
+  
+  runAsGroup:
+    rule: 'MustRunAs'
+    ranges:
+      - min: 10001
+        max: 10001
+  
+  fsGroup:
+    rule: 'MustRunAs'
+    ranges:
+      - min: 10001
+        max: 10001
+  
+  # SELinux (if applicable)
+  seLinux:
+    rule: 'RunAsAny'
+  
+  # Supplemental groups
+  supplementalGroups:
+    rule: 'MustRunAs'
+    ranges:
+      - min: 10001
+        max: 10001
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "payment-engine.fullname" . }}-psp
+  labels:
+    {{- include "payment-engine.labels" . | nindent 4 }}
+rules:
+- apiGroups: ['policy']
+  resources: ['podsecuritypolicies']
+  verbs: ['use']
+  resourceNames:
+  - {{ include "payment-engine.fullname" . }}
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "payment-engine.fullname" . }}-psp
+  labels:
+    {{- include "payment-engine.labels" . | nindent 4 }}
+roleRef:
+  kind: Role
+  name: {{ include "payment-engine.fullname" . }}-psp
+  apiGroup: rbac.authorization.k8s.io
+subjects:
+- kind: ServiceAccount
+  name: {{ include "payment-engine.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}

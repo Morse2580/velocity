@@ -1,0 +1,270 @@
+# Default values for payment-engine
+# This is optimized for cloud-adjacent deployment
+
+global:
+  imageRegistry: ""
+  imagePullSecrets: []
+  storageClass: ""
+  
+image:
+  registry: docker.io
+  repository: payment-engine/engine
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Deployment configuration
+replicaCount: 3
+
+# Performance-critical pod configuration
+podTemplate:
+  # Resource requirements for sub-15ms p99
+  resources:
+    limits:
+      cpu: "2000m"
+      memory: "2Gi"
+    requests:
+      cpu: "1000m" 
+      memory: "1Gi"
+  
+  # Node selection for performance
+  nodeSelector:
+    node-type: "high-performance"
+    nvme-storage: "true"
+  
+  # Pod anti-affinity for availability
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+            - key: app.kubernetes.io/name
+              operator: In
+              values:
+              - payment-engine
+          topologyKey: kubernetes.io/hostname
+  
+  # Tolerations for dedicated nodes
+  tolerations: []
+  
+  # Security context
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    capabilities:
+      drop:
+      - ALL
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+
+# Service configuration
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 8080
+  annotations: {}
+
+# Engine configuration
+engine:
+  # Performance settings
+  maxConcurrentRequests: 10000
+  requestTimeoutMs: 25
+  sloTargetP99Us: 15000
+  
+  # Component toggles
+  enableRules: true
+  enableML: true
+  enableVelocityTracking: true
+  enableAudit: true
+  
+  # Logging
+  logLevel: "info" # debug, info, warn, error
+  logFormat: "json" # json, console
+
+# State storage (Pebble KV)
+state:
+  # Persistence
+  persistence:
+    enabled: true
+    storageClass: "nvme-ssd"
+    size: "100Gi"
+    accessModes:
+      - ReadWriteOnce
+  
+  # Performance tuning
+  cacheSize: "128" # MB
+  compactionThreads: 4
+  memTableSize: "64" # MB
+
+# Rules engine
+rules:
+  # Configuration source
+  configSource: "configmap" # configmap, vault, external
+  reloadIntervalMinutes: 5
+  
+  # Performance limits  
+  maxRulesPerRequest: 50
+  evaluationTimeoutMs: 1
+
+# ML inference
+ml:
+  # Model configuration
+  modelPath: "/models/risk-model.onnx"
+  maxFeatures: 64
+  inferenceTimeoutMs: 5
+  
+  # Model storage
+  modelStorage:
+    type: "configmap" # configmap, pvc, s3
+    source: "risk-model"
+
+# Audit logging
+audit:
+  enabled: true
+  # Kafka configuration
+  kafka:
+    brokers: "redpanda:9092"
+    topic: "payment-audit"
+    batchSize: 1000
+    batchTimeoutMs: 100
+    compressionType: "lz4"
+  
+  # Hash chaining for tamper evidence
+  hashChaining:
+    enabled: true
+    algorithm: "sha256"
+
+# Security configuration
+security:
+  # mTLS
+  tls:
+    enabled: false
+    certPath: "/etc/tls/tls.crt"
+    keyPath: "/etc/tls/tls.key"
+    caPath: "/etc/tls/ca.crt"
+  
+  # Vault integration
+  vault:
+    enabled: false
+    address: "https://vault:8200"
+    tokenPath: "/vault/secrets/token"
+    transitKeyName: "payment-engine"
+
+# Observability
+metrics:
+  enabled: true
+  port: 9090
+  path: "/metrics"
+  
+  # Prometheus ServiceMonitor
+  serviceMonitor:
+    enabled: false
+    interval: "10s"
+    scrapeTimeout: "10s"
+    labels: {}
+
+tracing:
+  enabled: false
+  jaegerEndpoint: "http://jaeger:14268/api/traces"
+  samplingRate: 0.1
+
+# Health checks optimized for fast startup
+healthcheck:
+  enabled: true
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+# Horizontal Pod Autoscaler
+hpa:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 20
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+# Pod Disruption Budget
+pdb:
+  enabled: true
+  minAvailable: 2
+
+# Network Policy
+networkPolicy:
+  enabled: false
+  ingress:
+    - from:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: adapter-http
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: adapter-iso8583
+      ports:
+      - protocol: TCP
+        port: 8080
+  egress:
+    - to:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: redpanda
+      ports:
+      - protocol: TCP  
+        port: 9092
+    - to:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: vault
+      ports:
+      - protocol: TCP
+        port: 8200
+
+# ConfigMaps and Secrets
+configMaps:
+  engine-config:
+    data:
+      config.yaml: |
+        server:
+          port: 8080
+          read_timeout: "10s"
+          write_timeout: "10s"
+          idle_timeout: "120s"
+        engine:
+          max_concurrent_requests: 10000
+          request_timeout: "25ms"
+          slo_target_p99_us: 15000
+        observability:
+          metrics_port: 9090
+          log_level: "info"
+          enable_profile: false
+
+secrets: {}
+
+# Additional volumes and mounts
+volumes: []
+volumeMounts: []
+
+# Init containers for setup
+initContainers: []
+
+# Sidecar containers  
+sidecars: []
+
+# Pod labels and annotations
+podLabels:
+  slo.payment-engine.io/latency-critical: "true"
+  performance.payment-engine.io/tier: "p99-15ms"
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "9090"
+  prometheus.io/path: "/metrics"

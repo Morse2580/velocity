@@ -1,0 +1,154 @@
+// Payment Engine Protocol Definitions v1
+// Traditional implementation for baseline comparison
+
+syntax = "proto3";
+
+package payment.v1;
+option go_package = "github.com/instant-engine/payment-engine/api/gen/payment/v1;paymentv1";
+
+import "google/protobuf/timestamp.proto";
+
+// Traditional Payment Decision Service 
+service PaymentDecisionEngine {
+  // Traditional authorization endpoint (baseline for performance comparison)
+  rpc Authorize(AuthRequest) returns (DecisionResponse);
+  
+  // Health check
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+// Traditional AuthRequest - string-heavy, nested objects
+// Expected parsing time: 2-3ms (baseline for comparison)
+message AuthRequest {
+  // === IDENTIFICATION ===
+  string correlation_id = 1;              // UUID string "550e8400-e29b-41d4-a716-446655440000"
+  
+  // === PAYMENT DETAILS ===
+  string pan_token = 2;                   // Base64 encoded token
+  string amount = 3;                      // Decimal string "123.45"
+  string currency_code = 4;               // ISO currency string "USD"
+  
+  // === MERCHANT INFORMATION (nested object) ===
+  MerchantInfo merchant = 5;
+  
+  // === LOCATION (nested object) ===  
+  LocationInfo location = 6;
+  
+  // === TRANSACTION CONTEXT ===
+  string transaction_type = 7;            // String enum "PURCHASE"
+  string channel = 8;                     // String enum "POS"
+  google.protobuf.Timestamp timestamp = 9; // Standard timestamp
+  
+  // === METADATA (expensive arrays) ===
+  repeated string tags = 10;              // String arrays
+  map<string, string> metadata = 11;     // String maps
+  repeated CustomField custom_fields = 12; // Dynamic fields
+}
+
+message MerchantInfo {
+  string merchant_id = 1;                 // String ID "MERCH_12345"
+  string terminal_id = 2;                 // String ID "TERM_67890"
+  string merchant_name = 3;               // Full name string
+  string merchant_category_code = 4;      // String MCC "5411"
+  string industry = 5;                    // Industry description
+  string phone = 6;                       // Phone number string
+  string email = 7;                       // Email string
+}
+
+message LocationInfo {
+  string latitude = 8;                    // Decimal string "37.7749"
+  string longitude = 9;                   // Decimal string "-122.4194"  
+  string country_code = 10;               // String "US"
+  string region = 11;                     // String "CA"
+  string city = 12;                       // String "San Francisco"
+  string postal_code = 13;                // String "94102"
+  string address_line1 = 14;              // Full address
+  string address_line2 = 15;              // Suite/unit
+}
+
+message CustomField {
+  string name = 1;                        // Field name
+  string value = 2;                       // Field value  
+  string type = 3;                        // Type descriptor
+}
+
+// Traditional DecisionResponse - verbose, string-heavy
+message DecisionResponse {
+  // === CORRELATION ===
+  string correlation_id = 1;
+  
+  // === DECISION ===
+  string decision = 2;                    // String enum "APPROVE"
+  repeated string reason_codes = 3;       // String array ["VELOCITY_EXCEEDED"]
+  string risk_level = 4;                  // String "HIGH"
+  
+  // === DETAILED RESULTS ===
+  RuleResults rules = 5;                  // Nested rule details
+  MLResults ml_results = 6;               // Nested ML details
+  VelocityResults velocity = 7;           // Nested velocity details
+  
+  // === PERFORMANCE METRICS ===
+  PerformanceMetrics performance = 8;     // Nested performance
+  
+  // === AUDIT ===
+  string audit_trail_id = 9;              // UUID string
+  google.protobuf.Timestamp processed_at = 10; // Standard timestamp
+  
+  // === METADATA ===
+  map<string, string> metadata = 11;     // String maps
+  repeated string debug_info = 12;        // Debug strings
+}
+
+message RuleResults {
+  int32 total_rules_evaluated = 1;
+  repeated RuleResult results = 2;
+}
+
+message RuleResult {
+  string rule_id = 1;                     // String ID
+  string rule_name = 2;                   // Human readable name
+  bool matched = 3;
+  string score = 4;                       // Decimal string
+  string execution_time = 5;              // Duration string "1.5ms"
+  map<string, string> details = 6;       // String metadata
+}
+
+message MLResults {
+  string model_name = 1;                  // Model identifier
+  string model_version = 2;               // Version string
+  string risk_score = 3;                  // Decimal string
+  string confidence = 4;                  // Decimal string  
+  repeated string features_used = 5;      // Feature names
+  string execution_time = 6;              // Duration string
+}
+
+message VelocityResults {
+  repeated VelocityCheck checks = 1;
+}
+
+message VelocityCheck {
+  string check_type = 1;                  // "DAILY_COUNT"
+  string current_value = 2;               // Current count/amount
+  string limit_value = 3;                 // Limit threshold  
+  bool exceeded = 4;
+  string time_window = 5;                 // "24h"
+}
+
+message PerformanceMetrics {
+  string total_time = 1;                  // Duration string "12.5ms"
+  string adapter_time = 2;                // Duration string "2.1ms"
+  string rules_time = 3;                  // Duration string "0.8ms"
+  string state_time = 4;                  // Duration string "0.1ms"
+  string ml_time = 5;                     // Duration string "3.2ms"
+  string audit_time = 6;                  // Duration string "1.1ms"
+  repeated string slo_violations = 7;     // String array of violations
+}
+
+message HealthRequest {
+  string component = 1;                   // Optional component to check
+}
+
+message HealthResponse {
+  string status = 1;                      // "HEALTHY"
+  map<string, string> details = 2;       // Component details
+}

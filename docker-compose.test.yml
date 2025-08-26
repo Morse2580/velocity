@@ -1,0 +1,360 @@
+# Docker Compose for Phase 2: Real Infrastructure Integration Testing
+# Scaled-down production-like environment for comprehensive testing
+
+version: '3.8'
+
+name: payment-engine-test
+
+services:
+  # Payment Engine Service (Test Configuration)
+  payment-engine:
+    build:
+      context: .
+      dockerfile: deploy/docker/engine.Dockerfile
+      target: test
+    ports:
+      - "8080:8080"   # HTTP API
+      - "9090:9090"   # Metrics
+    environment:
+      - ENV=test
+      - LOG_LEVEL=info
+      - POSTGRES_URL=postgres://test_user:test_pass@postgres:5432/payment_engine_test?sslmode=disable
+      - REDIS_URL=redis://redis:6379/0
+      - KAFKA_BROKERS=redpanda:9092
+      - VAULT_ADDR=http://vault:8200
+      - VAULT_TOKEN=test-root-token
+      - PEBBLE_PATH=/data/pebble
+      # Performance test settings
+      - SLO_TOTAL_P99_MS=15
+      - SLO_ADAPTER_P99_MS=5
+      - SLO_RULES_P99_MS=1
+      - SLO_STATE_P99_MS=1
+      - SLO_ML_P99_MS=3
+      - SLO_AUDIT_P99_MS=1
+    volumes:
+      - pebble-data:/data/pebble
+      - ./tests/fixtures:/app/fixtures:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      vault:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  # ISO 8583 Adapter (Test Configuration)
+  adapter-iso8583:
+    build:
+      context: .
+      dockerfile: deploy/docker/adapter-iso8583.Dockerfile
+      target: test
+    ports:
+      - "8081:8080"
+      - "9091:9090"
+    environment:
+      - ENV=test
+      - ENGINE_URL=http://payment-engine:8080
+      - ISO_LISTEN_PORT=8080
+    depends_on:
+      payment-engine:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # HTTP Adapter (Test Configuration)
+  adapter-http:
+    build:
+      context: .
+      dockerfile: deploy/docker/adapter-http.Dockerfile  
+      target: test
+    ports:
+      - "8082:8080"
+      - "9092:9090"
+    environment:
+      - ENV=test
+      - ENGINE_URL=http://payment-engine:8080
+      - HTTP_LISTEN_PORT=8080
+    depends_on:
+      payment-engine:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # PostgreSQL (Scaled for Testing)
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=payment_engine_test
+      - POSTGRES_USER=test_user
+      - POSTGRES_PASSWORD=test_pass
+      - POSTGRES_INITDB_ARGS=--data-checksums
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./tests/fixtures/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U test_user -d payment_engine_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+    command: 
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - log_statement=all
+      - -c
+      - log_duration=on
+
+  # Redis (State Caching)
+  redis:
+    image: redis:7.2-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  # Redpanda (Kafka-compatible, lighter for testing)
+  redpanda:
+    image: redpandadata/redpanda:v23.3.5
+    command:
+      - redpanda
+      - start
+      - --smp 1
+      - --memory 512M
+      - --overprovisioned
+      - --node-id 0
+      - --kafka-addr PLAINTEXT://0.0.0.0:9092,EXTERNAL://0.0.0.0:19092
+      - --advertise-kafka-addr PLAINTEXT://redpanda:9092,EXTERNAL://localhost:19092
+    ports:
+      - "9092:9092"
+      - "19092:19092"
+      - "9644:9644"  # Admin API
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health --brokers=redpanda:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # Vault (Development/Test Mode)
+  vault:
+    image: hashicorp/vault:1.15
+    ports:
+      - "8200:8200"
+    environment:
+      - VAULT_DEV_ROOT_TOKEN_ID=test-root-token
+      - VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200
+      - VAULT_ADDR=http://127.0.0.1:8200
+    cap_add:
+      - IPC_LOCK
+    volumes:
+      - ./tests/fixtures/vault:/vault/config:ro
+    command: vault server -dev -dev-root-token-id=test-root-token
+    healthcheck:
+      test: ["CMD-SHELL", "vault status"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  # Prometheus (Metrics Collection)
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    ports:
+      - "9000:9090"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=1h'
+      - '--storage.tsdb.retention.size=500MB'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--web.enable-lifecycle'
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  # Grafana (Observability Dashboard)
+  grafana:
+    image: grafana/grafana:10.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=test123
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./observability/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./observability/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  # Test Runner Service (Orchestrates Testing)
+  test-runner:
+    build:
+      context: .
+      dockerfile: deploy/docker/test-runner.Dockerfile
+    environment:
+      - PAYMENT_ENGINE_URL=http://payment-engine:8080
+      - ISO_ADAPTER_URL=http://adapter-iso8583:8080
+      - HTTP_ADAPTER_URL=http://adapter-http:8080
+      - PROMETHEUS_URL=http://prometheus:9090
+      - TEST_PROFILE=phase2_integration
+      - TEST_DURATION=300s
+      - TARGET_TPS=1000
+    volumes:
+      - ./tests:/app/tests:ro
+      - test-results:/app/results
+    depends_on:
+      payment-engine:
+        condition: service_healthy
+      adapter-iso8583:
+        condition: service_started
+      adapter-http:
+        condition: service_started
+      prometheus:
+        condition: service_started
+    profiles:
+      - testing
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # Load Generator (Realistic Traffic Simulation)
+  load-generator:
+    build:
+      context: .
+      dockerfile: deploy/docker/load-generator.Dockerfile
+    environment:
+      - ENGINE_URL=http://payment-engine:8080
+      - LOAD_PROFILE=TestProfile
+      - TARGET_TPS=2500
+      - DURATION=120s
+      - RAMP_UP=10s
+      - METRICS_ENDPOINT=http://prometheus:9090
+    volumes:
+      - load-test-results:/app/results
+    depends_on:
+      payment-engine:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
+    profiles:
+      - load-testing
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+
+# Named volumes for data persistence during testing
+volumes:
+  postgres-data:
+    driver: local
+  redis-data:
+    driver: local
+  redpanda-data:
+    driver: local
+  pebble-data:
+    driver: local
+  prometheus-data:
+    driver: local
+  grafana-data:
+    driver: local
+  test-results:
+    driver: local
+  load-test-results:
+    driver: local
+
+# Networks for test isolation
+networks:
+  default:
+    name: payment-engine-test
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# Health check utility service
+services:
+  healthcheck:
+    image: curlimages/curl:8.4.0
+    profiles:
+      - tools
+    volumes:
+      - ./scripts:/scripts:ro
+    command: /scripts/wait-for-services.sh
+    depends_on:
+      - payment-engine
+      - postgres
+      - redis
+      - redpanda
+      - vault

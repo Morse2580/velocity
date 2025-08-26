@@ -1,0 +1,443 @@
+// Payment Engine Protocol Definitions v2
+// Optimized for sub-15ms processing with 96-byte fixed-size design
+
+syntax = "proto3";
+
+package payment.v2;
+option go_package = "github.com/instant-engine/payment-engine/api/gen/payment/v2;paymentv2";
+
+// Multi-tier Payment Decision Service
+service PaymentDecisionEngine {
+  // Ultra-fast path - 96-byte optimized design
+  // Target: <12ms p99 with <300μs parsing time
+  rpc AuthorizeFast(FastAuthRequest) returns (FastDecisionResponse);
+  
+  // Standard path - balanced performance and features  
+  // Target: <20ms p99 with <500μs parsing time
+  rpc Authorize(AuthRequest) returns (DecisionResponse);
+  
+  // Complete path - full feature set
+  // Target: <40ms p99 with traditional parsing
+  rpc AuthorizeComplete(CompleteAuthRequest) returns (CompleteDecisionResponse);
+  
+  // Health and diagnostics
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc GetPerformanceMetrics(MetricsRequest) returns (MetricsResponse);
+}
+
+// FastAuthRequest - Ultra-optimized 96-byte design
+// All fields are fixed-width for single cache-line access
+// Expected parsing time: <300μs (10x faster than v1)
+message FastAuthRequest {
+  // === IDENTIFICATION & CORRELATION (8 bytes) ===
+  fixed64 correlation_id = 1;            // 8 bytes - nanosecond timestamp + sequence
+
+  // === PAYMENT CORE (24 bytes) ===
+  fixed64 pan_token_hash = 2;            // 8 bytes - SHA256 truncated to 64-bit
+  int64 amount_cents = 3;                // 8 bytes - amount in smallest currency unit
+  fixed32 currency_code = 4;             // 4 bytes - ISO 4217 as uint32
+  fixed32 mcc = 5;                       // 4 bytes - merchant category code
+
+  // === MERCHANT (16 bytes) ===
+  fixed64 merchant_id_hash = 6;          // 8 bytes - hashed merchant identifier
+  fixed64 terminal_id = 7;               // 8 bytes - terminal identifier
+
+  // === GEOGRAPHIC (16 bytes) ===
+  fixed32 country_code = 8;              // 4 bytes - ISO 3166-1 as uint32
+  int32 latitude_e7 = 9;                 // 4 bytes - latitude * 10^7 (Google format)
+  int32 longitude_e7 = 10;               // 4 bytes - longitude * 10^7
+  fixed32 postal_code_hash = 11;         // 4 bytes - hashed postal code
+
+  // === TIMING & CONTEXT (16 bytes) ===
+  int64 request_time_nanos = 12;         // 8 bytes - unix nanoseconds
+  fixed32 channel_type = 13;             // 4 bytes - ChannelType enum
+  fixed32 transaction_type = 14;         // 4 bytes - TransactionType enum
+
+  // === VELOCITY HINTS (16 bytes) ===
+  // Pre-computed by adapter to avoid state lookups in fast path
+  int32 daily_count_hint = 15;           // 4 bytes - transactions today
+  int64 daily_amount_hint = 16;          // 8 bytes - amount spent today (cents)
+  fixed32 velocity_flags = 17;           // 4 bytes - bitfield of velocity signals
+
+  // Total: 96 bytes - fits in single cache line (128 bytes)
+  // No strings, no repeated fields, no nested messages
+}
+
+// Standard AuthRequest - Balanced design
+// Some optimization but retains flexibility
+message AuthRequest {
+  // === CORE (optimized) ===
+  fixed64 correlation_id = 1;
+  fixed64 pan_token_hash = 2;
+  int64 amount_cents = 3;
+  fixed32 currency_code = 4;
+  fixed32 mcc = 5;
+
+  // === MERCHANT (mixed approach) ===
+  fixed64 merchant_id_hash = 6;
+  fixed64 terminal_id = 7;
+  string merchant_name = 8;              // Kept as string for flexibility
+
+  // === LOCATION (optimized) ===
+  fixed32 country_code = 9;
+  int32 latitude_e7 = 10;
+  int32 longitude_e7 = 11;
+  string city = 12;                      // Kept as string
+
+  // === CONTEXT ===
+  int64 request_time_nanos = 13;
+  ChannelType channel_type = 14;         // Enum instead of string
+  TransactionType transaction_type = 15;  // Enum instead of string
+
+  // === VELOCITY HINTS ===
+  VelocityHints velocity_hints = 16;     // Structured hints
+
+  // === LIMITED METADATA ===
+  repeated fixed32 feature_flags = 17;   // Bitfield array instead of strings
+}
+
+// Complete AuthRequest - Full compatibility
+// Traditional design with all features
+message CompleteAuthRequest {
+  // Includes everything from v1 for full compatibility
+  string correlation_id = 1;
+  string pan_token = 2;
+  string amount = 3;
+  string currency_code = 4;
+  
+  CompleteMerchantInfo merchant = 5;
+  CompleteLocationInfo location = 6;
+  
+  string transaction_type = 7;
+  string channel = 8;
+  int64 timestamp_nanos = 9;
+  
+  repeated string tags = 10;
+  map<string, string> metadata = 11;
+  repeated CustomField custom_fields = 12;
+  
+  // Plus enhanced features
+  RiskContext risk_context = 13;
+  ComplianceContext compliance_context = 14;
+}
+
+// FastDecisionResponse - Minimal 96-byte response
+message FastDecisionResponse {
+  // === CORRELATION (8 bytes) ===
+  fixed64 correlation_id = 1;
+
+  // === DECISION (8 bytes) ===
+  Decision decision = 2;                 // 4 bytes enum
+  fixed32 reason_code = 3;               // 4 bytes - ReasonCode enum
+
+  // === PERFORMANCE METRICS (32 bytes) ===
+  int32 total_time_micros = 4;           // 4 bytes - total processing time
+  int32 adapter_time_micros = 5;         // 4 bytes - stage breakdown
+  int32 rules_time_micros = 6;           // 4 bytes
+  int32 state_time_micros = 7;           // 4 bytes
+  int32 ml_time_micros = 8;              // 4 bytes
+  int32 audit_time_micros = 9;           // 4 bytes
+  int32 queue_time_micros = 10;          // 4 bytes - queueing delay
+  fixed32 performance_flags = 11;        // 4 bytes - SLO violation bitmap
+
+  // === RISK & SCORING (16 bytes) ===
+  int32 risk_score_e4 = 12;              // 4 bytes - risk score * 10^4 (avoid float)
+  fixed32 rule_match_bitmap = 13;        // 4 bytes - which rules matched (32 rules max)
+  int32 ml_confidence_e4 = 14;           // 4 bytes - ML confidence * 10^4
+  fixed32 velocity_flags = 15;           // 4 bytes - velocity check results
+
+  // === AUDIT TRAIL (16 bytes) ===
+  fixed64 audit_sequence_id = 16;        // 8 bytes - audit chain position
+  fixed64 audit_hash = 17;               // 8 bytes - hash chain link
+
+  // === METADATA (8 bytes) ===
+  int64 response_time_nanos = 18;        // 8 bytes - response timestamp
+
+  // === EXTENSIONS (8 bytes) ===
+  fixed64 extensions_ref = 19;           // 8 bytes - reference to extended data (if any)
+
+  // Total: ~104 bytes (close to 96-byte target)
+}
+
+// Standard DecisionResponse - Balanced approach
+message DecisionResponse {
+  fixed64 correlation_id = 1;
+  Decision decision = 2;
+  ReasonCode reason_code = 3;
+  
+  PerformanceMetrics performance = 4;
+  RiskScoring risk = 5;
+  AuditInfo audit = 6;
+  
+  // Optional detailed results (not in fast path)
+  RuleResults rules = 7;
+  MLResults ml_results = 8;
+}
+
+// Complete DecisionResponse - Full feature set
+message CompleteDecisionResponse {
+  // Everything from standard response
+  string correlation_id = 1;
+  string decision = 2;
+  repeated string reason_codes = 3;
+  
+  // Plus full traditional results
+  DetailedRuleResults detailed_rules = 4;
+  DetailedMLResults detailed_ml = 5;
+  DetailedVelocityResults detailed_velocity = 6;
+  DetailedPerformanceMetrics detailed_performance = 7;
+  
+  map<string, string> metadata = 8;
+  repeated string debug_info = 9;
+  ComplianceInfo compliance = 10;
+}
+
+// Supporting message types
+
+message VelocityHints {
+  int32 daily_count = 1;
+  int64 daily_amount_cents = 2;
+  int32 weekly_count = 3;
+  int64 weekly_amount_cents = 4;
+  int32 monthly_count = 5;
+  int64 monthly_amount_cents = 6;
+  fixed32 pattern_flags = 7;              // Behavioral pattern indicators
+}
+
+message PerformanceMetrics {
+  int32 total_time_micros = 1;
+  int32 parse_time_micros = 2;
+  int32 route_time_micros = 3;
+  int32 process_time_micros = 4;
+  int32 serialize_time_micros = 5;
+  fixed32 slo_violation_flags = 6;
+}
+
+message RiskScoring {
+  int32 risk_score_e4 = 1;               // Score * 10^4
+  int32 confidence_e4 = 2;               // Confidence * 10^4
+  fixed32 factor_bitmap = 3;             // Contributing risk factors
+}
+
+message AuditInfo {
+  fixed64 sequence_id = 1;
+  fixed64 hash_chain_link = 2;
+  int64 logged_at_nanos = 3;
+}
+
+message RuleResults {
+  int32 rules_evaluated = 1;
+  int32 rules_matched = 2;
+  fixed32 match_bitmap = 3;              // Which rules matched
+  int32 total_execution_time_micros = 4;
+}
+
+message MLResults {
+  fixed32 model_id = 1;                  // Model identifier hash
+  int32 prediction_score_e4 = 2;         // Prediction * 10^4
+  int32 execution_time_micros = 3;
+  fixed32 feature_count = 4;
+}
+
+// Extended types for complete API
+
+message CompleteMerchantInfo {
+  string merchant_id = 1;
+  string terminal_id = 2;
+  string merchant_name = 3;
+  string merchant_category_code = 4;
+  string industry = 5;
+  string phone = 6;
+  string email = 7;
+  string website = 8;
+  repeated string certifications = 9;
+}
+
+message CompleteLocationInfo {
+  string latitude = 1;
+  string longitude = 2;
+  string country_code = 3;
+  string region = 4;
+  string city = 5;
+  string postal_code = 6;
+  string address_line1 = 7;
+  string address_line2 = 8;
+  string timezone = 9;
+}
+
+message CustomField {
+  string name = 1;
+  string value = 2;
+  string type = 3;
+  bool required = 4;
+}
+
+message RiskContext {
+  repeated string risk_indicators = 1;
+  string risk_profile = 2;
+  map<string, string> risk_attributes = 3;
+}
+
+message ComplianceContext {
+  repeated string regulations = 1;
+  map<string, string> compliance_data = 2;
+  bool requires_enhanced_due_diligence = 3;
+}
+
+message DetailedRuleResults {
+  repeated DetailedRuleResult results = 1;
+}
+
+message DetailedRuleResult {
+  string rule_id = 1;
+  string rule_name = 2;
+  bool matched = 3;
+  string score = 4;
+  string execution_time = 5;
+  map<string, string> details = 6;
+}
+
+message DetailedMLResults {
+  string model_name = 1;
+  string model_version = 2;
+  string risk_score = 3;
+  string confidence = 4;
+  repeated string features_used = 5;
+  string execution_time = 6;
+  map<string, string> feature_values = 7;
+}
+
+message DetailedVelocityResults {
+  repeated DetailedVelocityCheck checks = 1;
+}
+
+message DetailedVelocityCheck {
+  string check_type = 1;
+  string current_value = 2;
+  string limit_value = 3;
+  bool exceeded = 4;
+  string time_window = 5;
+  string last_reset = 6;
+}
+
+message DetailedPerformanceMetrics {
+  string total_time = 1;
+  repeated StageMetric stages = 2;
+  repeated string slo_violations = 3;
+  map<string, string> resource_usage = 4;
+}
+
+message StageMetric {
+  string stage_name = 1;
+  string duration = 2;
+  string status = 3;
+  string error = 4;
+}
+
+message ComplianceInfo {
+  repeated string applicable_regulations = 1;
+  map<string, string> compliance_scores = 2;
+  repeated string required_disclosures = 3;
+}
+
+// Health and diagnostics
+
+message HealthRequest {
+  string component = 1;
+  bool detailed = 2;
+}
+
+message HealthResponse {
+  HealthStatus status = 1;
+  map<string, string> component_status = 2;
+  PerformanceMetrics current_performance = 3;
+}
+
+message MetricsRequest {
+  int64 start_time_nanos = 1;
+  int64 end_time_nanos = 2;
+  repeated string metric_names = 3;
+}
+
+message MetricsResponse {
+  repeated MetricSeries metrics = 1;
+}
+
+message MetricSeries {
+  string name = 1;
+  repeated MetricPoint points = 2;
+}
+
+message MetricPoint {
+  int64 timestamp_nanos = 1;
+  double value = 2;
+}
+
+// Enums for type safety and performance
+
+enum Decision {
+  DECISION_UNKNOWN = 0;
+  DECISION_APPROVE = 1;
+  DECISION_DECLINE = 2;
+  DECISION_REVIEW = 3;
+}
+
+enum ReasonCode {
+  REASON_UNKNOWN = 0;
+  
+  // Rules-based (1-999)
+  REASON_VELOCITY_EXCEEDED = 1;
+  REASON_AMOUNT_LIMIT = 2;
+  REASON_GEO_RESTRICTION = 3;
+  REASON_MERCHANT_BLOCKED = 4;
+  REASON_CARD_SUSPENDED = 5;
+  REASON_TIME_RESTRICTION = 6;
+  REASON_MCC_BLOCKED = 7;
+  REASON_COUNTRY_BLOCKED = 8;
+  REASON_DUPLICATE_TRANSACTION = 9;
+  REASON_INVALID_TERMINAL = 10;
+  
+  // ML-based (1000-1999)
+  REASON_ML_HIGH_RISK = 1000;
+  REASON_ML_ANOMALY = 1001;
+  REASON_ML_FRAUD_PATTERN = 1002;
+  REASON_ML_REVIEW_QUEUE = 1003;
+  REASON_ML_MODEL_ERROR = 1004;
+  
+  // System (2000-2999)
+  REASON_SYSTEM_ERROR = 2000;
+  REASON_TIMEOUT = 2001;
+  REASON_STATE_UNAVAILABLE = 2002;
+  REASON_AUDIT_FAILURE = 2003;
+  REASON_TOKEN_INVALID = 2004;
+  REASON_RATE_LIMITED = 2005;
+}
+
+enum ChannelType {
+  CHANNEL_UNKNOWN = 0;
+  CHANNEL_POS = 1;
+  CHANNEL_ATM = 2;
+  CHANNEL_ONLINE = 3;
+  CHANNEL_MOBILE = 4;
+  CHANNEL_CONTACTLESS = 5;
+  CHANNEL_PHONE = 6;
+  CHANNEL_MAIL_ORDER = 7;
+}
+
+enum TransactionType {
+  TRANSACTION_UNKNOWN = 0;
+  TRANSACTION_PURCHASE = 1;
+  TRANSACTION_WITHDRAWAL = 2;
+  TRANSACTION_REFUND = 3;
+  TRANSACTION_BALANCE_INQUIRY = 4;
+  TRANSACTION_TRANSFER = 5;
+  TRANSACTION_PAYMENT = 6;
+  TRANSACTION_PREAUTH = 7;
+}
+
+enum HealthStatus {
+  HEALTH_UNKNOWN = 0;
+  HEALTH_HEALTHY = 1;
+  HEALTH_DEGRADED = 2;
+  HEALTH_UNHEALTHY = 3;
+}
